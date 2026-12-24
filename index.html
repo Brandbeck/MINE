@@ -330,6 +330,14 @@
     .icon-btn { background:transparent; padding:6px 8px; }
     .modal-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:20px; }
     .modal-actions .primary { width:auto; margin-top:0; }
+    .file-row { display:flex; align-items:center; gap:14px; }
+    .file-icon { font-size:28px; flex:0 0 auto; }
+    .file-info { min-width:0; flex:1 1 auto; }
+    .file-name { display:block; font-weight:700; overflow-wrap:anywhere; }
+    .file-meta { color:#6b7280; font-size:13px; margin-top:3px; }
+    .file-actions { display:flex; gap:8px; flex:0 0 auto; flex-wrap:wrap; justify-content:flex-end; }
+    .file-actions button { width:auto; margin-top:0; }
+    @media (max-width:700px) { .file-row { flex-wrap:wrap; } .file-actions { width:100%; justify-content:flex-start; } }
     .empty { background:white; padding:25px; border-radius:16px; color:#6b7280; text-align:center; }
     .work-row {
       display:grid;
@@ -538,7 +546,7 @@
         <span>🔒 Privat</span><span>⌄</span>
       </button>
       <div class="sidebar-submenu" id="sidebarPrivatMenu">
-        <div style="color:#9ca3af;font-size:13px;padding:5px 8px 10px;">Noch keine Bereiche</div>
+        <button type="button" data-section="dateien">📁 Dateien</button>
       </div>
     </nav>
     <button id="logoutBtn" class="logout">Abmelden</button>
@@ -570,9 +578,9 @@
               <div class="category-title"><span>🔒</span><span>Privat</span></div>
               <span class="category-arrow">⌄</span>
             </div>
-            <p class="category-note">Noch keine Bereiche angelegt.</p>
+            <p class="category-note">Dateien</p>
             <div class="category-menu">
-              <div style="color:#6b7280;font-size:14px;">Hier können später private Bereiche ergänzt werden.</div>
+              <button type="button" data-section="dateien">📁 Dateien</button>
             </div>
           </div>
         </div>
@@ -683,6 +691,26 @@
         <div id="workList"></div>
       </div>
 
+      <div id="dateien" class="section hidden">
+        <div class="stats" id="fileStats">
+          <div class="stat"><strong id="fileCount">0</strong><span>Dateien</span></div>
+          <div class="stat"><strong id="fileSize">0 MB</strong><span>Gesamtgröße</span></div>
+        </div>
+        <div class="toolbar">
+          <button id="fileUploadBtn" class="primary small" type="button">⬆️ Dateien hochladen</button>
+          <input id="fileInput" type="file" multiple hidden>
+          <input id="fileSearch" class="search" placeholder="🔎 Datei suchen ...">
+          <select id="fileSort" class="sort">
+            <option value="newest">Neueste zuerst</option>
+            <option value="oldest">Älteste zuerst</option>
+            <option value="name">Name A–Z</option>
+            <option value="size">Größte zuerst</option>
+          </select>
+        </div>
+        <div id="fileStatus" class="muted" style="margin:0 0 12px;min-height:20px;"></div>
+        <div id="fileList"></div>
+      </div>
+
       <div id="workModal" class="modal hidden">
         <div class="modal-card">
           <div class="modal-head">
@@ -785,6 +813,14 @@
       const list = document.getElementById("workList");
       if (list) list.innerHTML = '<div class="empty">Arbeitszeiten konnten nicht geladen werden.</div>';
     }
+
+    try {
+      await loadFilesData();
+    } catch (e) {
+      console.error("MINE Dateien laden:", e);
+      const list = document.getElementById("fileList");
+      if (list) list.innerHTML = '<div class="empty">Dateien konnten nicht geladen werden. Wurde das SQL-Skript für den Dateibereich schon ausgeführt?</div>';
+    }
   }
 
   loginForm.addEventListener("submit", async (event) => {
@@ -842,7 +878,8 @@
     const titles = {
       dashboard: "Übersicht",
       schnupper: "Schnupperkinder",
-      arbeitszeit: "Arbeitszeiten"
+      arbeitszeit: "Arbeitszeiten",
+      dateien: "Dateien"
     };
     pageTitle.textContent = titles[target] || "Übersicht";
   }
@@ -1648,6 +1685,159 @@
       }
     });
   }
+
+
+  /* ===== Dateien (Supabase Storage, privater Bereich) ===== */
+  const FILE_BUCKET = "mine-dateien";
+  const FILE_MAX_BYTES = 50 * 1024 * 1024;
+  let filesCache = [];
+
+  function fmtBytes(n) {
+    if (!n && n !== 0) return "-";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(0) + " KB";
+    return (n / 1024 / 1024).toFixed(1).replace(".", ",") + " MB";
+  }
+  function fileIcon(name, type) {
+    const n = (name || "").toLowerCase();
+    if ((type || "").startsWith("image/")) return "🖼️";
+    if ((type || "").startsWith("video/")) return "🎬";
+    if (n.endsWith(".pdf")) return "📕";
+    if (/\.(xlsx?|csv)$/.test(n)) return "📊";
+    if (/\.(docx?|txt|rtf)$/.test(n)) return "📄";
+    if (/\.(zip|rar|7z)$/.test(n)) return "🗜️";
+    return "📎";
+  }
+  function safeFileName(name) {
+    return name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(-120) || "datei";
+  }
+  function setFileStatus(text, isError) {
+    const el = document.getElementById("fileStatus");
+    if (!el) return;
+    el.textContent = text || "";
+    el.style.color = isError ? "#991b1b" : "#6b7280";
+  }
+
+  async function loadFilesData() {
+    const { data, error } = await supabaseClient
+      .from("dateien").select("*").order("created_at", { ascending: false });
+    if (error) throw error;
+    filesCache = data || [];
+    renderFiles();
+  }
+
+  function renderFiles() {
+    const list = document.getElementById("fileList");
+    if (!list) return;
+    const q = document.getElementById("fileSearch").value.trim().toLowerCase();
+    const sort = document.getElementById("fileSort").value;
+    let rows = filesCache.filter(f => !q || (f.name || "").toLowerCase().includes(q));
+    rows.sort((a, b) => {
+      if (sort === "oldest") return String(a.created_at).localeCompare(String(b.created_at));
+      if (sort === "name") return (a.name || "").localeCompare(b.name || "", "de");
+      if (sort === "size") return (b.groesse || 0) - (a.groesse || 0);
+      return String(b.created_at).localeCompare(String(a.created_at));
+    });
+    document.getElementById("fileCount").textContent = filesCache.length;
+    document.getElementById("fileSize").textContent =
+      fmtBytes(filesCache.reduce((s, f) => s + (f.groesse || 0), 0));
+    if (!rows.length) {
+      list.innerHTML = '<div class="empty">' +
+        (filesCache.length ? "Keine passenden Dateien gefunden." : "Noch keine Dateien hochgeladen.") + "</div>";
+      return;
+    }
+    list.innerHTML = rows.map(f => {
+      const d = f.created_at ? new Date(f.created_at) : null;
+      const when = d ? d.toLocaleDateString("de-DE") + " " + d.toLocaleTimeString("de-DE", {hour:"2-digit", minute:"2-digit"}) : "-";
+      const owner = profilesCache.find(x => x.id === f.user_id);
+      const ownerName = owner?.vorname || owner?.username || "Benutzer";
+      const mine = f.user_id === window.currentAuthUserId;
+      return `<div class="child-card">
+        <div class="file-row">
+          <div class="file-icon">${fileIcon(f.name, f.typ)}</div>
+          <div class="file-info">
+            <span class="file-name">${escapeHtml(f.name)}</span>
+            <div class="file-meta">${fmtBytes(f.groesse)} · ${when} · von ${escapeHtml(ownerName)}</div>
+          </div>
+          <div class="file-actions">
+            <button class="secondary" onclick="openFile('${f.id}')">👁️ Öffnen</button>
+            <button class="secondary" onclick="downloadFile('${f.id}')">⬇️ Laden</button>
+            ${mine ? `<button class="danger" onclick="deleteFile('${f.id}')">🗑️ Löschen</button>` : ""}
+          </div>
+        </div>
+      </div>`;
+    }).join("");
+  }
+
+  async function uploadFiles(files) {
+    const { data: userData } = await supabaseClient.auth.getUser();
+    const uid = userData?.user?.id;
+    if (!uid) { setFileStatus("Bitte neu anmelden.", true); return; }
+    let ok = 0, failed = [];
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      setFileStatus(`Lade hoch (${i + 1} von ${files.length}): ${file.name} …`);
+      if (file.size > FILE_MAX_BYTES) { failed.push(`${file.name} (größer als 50 MB)`); continue; }
+      const path = `${uid}/${crypto.randomUUID()}_${safeFileName(file.name)}`;
+      const up = await supabaseClient.storage.from(FILE_BUCKET)
+        .upload(path, file, { contentType: file.type || "application/octet-stream", upsert: false });
+      if (up.error) { failed.push(`${file.name} (${up.error.message})`); continue; }
+      const ins = await supabaseClient.from("dateien").insert({
+        name: file.name, pfad: path, groesse: file.size, typ: file.type || null
+      });
+      if (ins.error) {
+        await supabaseClient.storage.from(FILE_BUCKET).remove([path]);
+        failed.push(`${file.name} (${ins.error.message})`);
+        continue;
+      }
+      ok++;
+    }
+    await loadFilesData();
+    if (failed.length) setFileStatus(`${ok} hochgeladen. Fehlgeschlagen: ${failed.join("; ")}`, true);
+    else setFileStatus(`${ok} ${ok === 1 ? "Datei" : "Dateien"} hochgeladen.`);
+  }
+
+  async function signedFileUrl(id, download) {
+    const f = filesCache.find(x => x.id === id);
+    if (!f) return null;
+    const opts = download ? { download: f.name } : undefined;
+    const { data, error } = await supabaseClient.storage.from(FILE_BUCKET).createSignedUrl(f.pfad, 120, opts);
+    if (error) { setFileStatus("Datei konnte nicht geöffnet werden: " + error.message, true); return null; }
+    return data.signedUrl;
+  }
+  window.openFile = async id => {
+    const win = window.open("", "_blank"); // sofort öffnen, damit Smartphone-Browser es nicht blockieren
+    const url = await signedFileUrl(id, false);
+    if (!url) { if (win) win.close(); return; }
+    if (win) win.location.href = url; else window.location.href = url;
+  };
+  window.downloadFile = async id => {
+    const url = await signedFileUrl(id, true);
+    if (!url) return;
+    const a = document.createElement("a");
+    a.href = url; a.rel = "noopener";
+    document.body.appendChild(a); a.click(); a.remove();
+  };
+  window.deleteFile = async id => {
+    const f = filesCache.find(x => x.id === id);
+    if (!f || !confirm(`„${f.name}“ wirklich löschen?`)) return;
+    const rm = await supabaseClient.storage.from(FILE_BUCKET).remove([f.pfad]);
+    if (rm.error) { setFileStatus("Löschen fehlgeschlagen: " + rm.error.message, true); return; }
+    const del = await supabaseClient.from("dateien").delete().eq("id", id);
+    if (del.error) { setFileStatus("Löschen fehlgeschlagen: " + del.error.message, true); return; }
+    await loadFilesData();
+    setFileStatus("Datei gelöscht.");
+  };
+
+  document.getElementById("fileUploadBtn").addEventListener("click", () => document.getElementById("fileInput").click());
+  document.getElementById("fileInput").addEventListener("change", async e => {
+    const files = [...e.target.files];
+    e.target.value = "";
+    if (files.length) await uploadFiles(files);
+  });
+  document.getElementById("fileSearch").addEventListener("input", renderFiles);
+  document.getElementById("fileSort").addEventListener("change", renderFiles);
 
   supabaseClient.auth.getSession().then(({ data, error }) => {
     if (error) {
