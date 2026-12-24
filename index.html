@@ -337,6 +337,7 @@
     .file-meta { color:#6b7280; font-size:13px; margin-top:3px; }
     .file-actions { display:flex; gap:8px; flex:0 0 auto; flex-wrap:wrap; justify-content:flex-end; }
     .file-actions button { width:auto; margin-top:0; }
+    .file-link { display:inline-block; border-radius:10px; padding:12px 16px; font-size:15px; font-weight:700; text-decoration:none; background:#e5e7eb; color:#111827; }
     @media (max-width:700px) { .file-row { flex-wrap:wrap; } .file-actions { width:100%; justify-content:flex-start; } }
     .empty { background:white; padding:25px; border-radius:16px; color:#6b7280; text-align:center; }
     .work-row {
@@ -1724,7 +1725,35 @@
       .from("dateien").select("*").order("created_at", { ascending: false });
     if (error) throw error;
     filesCache = data || [];
+    await refreshFileUrls();
     renderFiles();
+  }
+
+  // Links werden vorab erzeugt (1 Stunde gueltig), damit "Oeffnen" ein echter Link ist.
+  // Das funktioniert auf iPhone/Android zuverlaessiger als ein Fenster, das erst nachtraeglich befuellt wird.
+  let fileUrls = {};
+  let fileUrlsAt = 0;
+  async function refreshFileUrls() {
+    fileUrls = {};
+    const files = filesCache.slice(0, 200);
+    if (!files.length) { fileUrlsAt = Date.now(); return; }
+    const bucket = supabaseClient.storage.from(FILE_BUCKET);
+    const inline = await bucket.createSignedUrls(files.map(f => f.pfad), 3600);
+    (inline.data || []).forEach(r => { if (r.signedUrl) fileUrls[r.path] = { view: r.signedUrl }; });
+    await Promise.all(files.map(async f => {
+      const r = await bucket.createSignedUrl(f.pfad, 3600, { download: f.name });
+      if (r.data?.signedUrl) (fileUrls[f.pfad] = fileUrls[f.pfad] || {}).dl = r.data.signedUrl;
+    }));
+    fileUrlsAt = Date.now();
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && filesCache.length && Date.now() - fileUrlsAt > 45 * 60 * 1000) {
+      loadFilesData().catch(e => console.error("MINE Dateien aktualisieren:", e));
+    }
+  });
+  function canPreview(f) {
+    const n = (f.name || "").toLowerCase(), t = f.typ || "";
+    return t.startsWith("image/") || t.startsWith("video/") || t === "application/pdf" || n.endsWith(".pdf") || /\.(jpe?g|png|gif|webp|heic)$/.test(n);
   }
 
   function renderFiles() {
@@ -1761,8 +1790,13 @@
             <div class="file-meta">${fmtBytes(f.groesse)} · ${when} · von ${escapeHtml(ownerName)}</div>
           </div>
           <div class="file-actions">
-            <button class="secondary" onclick="openFile('${f.id}')">👁️ Öffnen</button>
-            <button class="secondary" onclick="downloadFile('${f.id}')">⬇️ Laden</button>
+            ${(() => {
+              const u = fileUrls[f.pfad] || {};
+              const open = canPreview(f) ? u.view : u.dl;
+              const openLink = open ? `<a class="file-link" href="${escapeHtml(open)}" target="_blank" rel="noopener">${canPreview(f) ? "👁️ Öffnen" : "⬇️ Öffnen"}</a>` : "";
+              const dlLink = u.dl && canPreview(f) ? `<a class="file-link" href="${escapeHtml(u.dl)}" rel="noopener">⬇️ Laden</a>` : "";
+              return openLink + dlLink;
+            })()}
             ${mine ? `<button class="danger" onclick="deleteFile('${f.id}')">🗑️ Löschen</button>` : ""}
           </div>
         </div>
@@ -1798,27 +1832,6 @@
     else setFileStatus(`${ok} ${ok === 1 ? "Datei" : "Dateien"} hochgeladen.`);
   }
 
-  async function signedFileUrl(id, download) {
-    const f = filesCache.find(x => x.id === id);
-    if (!f) return null;
-    const opts = download ? { download: f.name } : undefined;
-    const { data, error } = await supabaseClient.storage.from(FILE_BUCKET).createSignedUrl(f.pfad, 120, opts);
-    if (error) { setFileStatus("Datei konnte nicht geöffnet werden: " + error.message, true); return null; }
-    return data.signedUrl;
-  }
-  window.openFile = async id => {
-    const win = window.open("", "_blank"); // sofort öffnen, damit Smartphone-Browser es nicht blockieren
-    const url = await signedFileUrl(id, false);
-    if (!url) { if (win) win.close(); return; }
-    if (win) win.location.href = url; else window.location.href = url;
-  };
-  window.downloadFile = async id => {
-    const url = await signedFileUrl(id, true);
-    if (!url) return;
-    const a = document.createElement("a");
-    a.href = url; a.rel = "noopener";
-    document.body.appendChild(a); a.click(); a.remove();
-  };
   window.deleteFile = async id => {
     const f = filesCache.find(x => x.id === id);
     if (!f || !confirm(`„${f.name}“ wirklich löschen?`)) return;
