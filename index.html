@@ -712,6 +712,17 @@
         <div id="fileList"></div>
       </div>
 
+      <div id="fileDeleteModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="fileDeleteTitle">
+        <div class="modal-card">
+          <div class="modal-head"><h2 id="fileDeleteTitle">Datei löschen</h2></div>
+          <p id="fileDeleteText" style="overflow-wrap:anywhere;"></p>
+          <div class="modal-actions">
+            <button type="button" class="secondary" id="fileDeleteCancel">Abbrechen</button>
+            <button type="button" class="danger" id="fileDeleteConfirm">Endgültig löschen</button>
+          </div>
+        </div>
+      </div>
+
       <div id="workModal" class="modal hidden">
         <div class="modal-card">
           <div class="modal-head">
@@ -1832,9 +1843,33 @@
     else setFileStatus(`${ok} ${ok === 1 ? "Datei" : "Dateien"} hochgeladen.`);
   }
 
+  // Rueckfrage direkt in der Seite statt confirm(), damit sie in jedem Browser angezeigt wird.
+  function askFileDelete(f) {
+    const modal = document.getElementById("fileDeleteModal");
+    const yes = document.getElementById("fileDeleteConfirm");
+    const no = document.getElementById("fileDeleteCancel");
+    const when = f.created_at
+      ? new Date(f.created_at).toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "short" }) : "-";
+    document.getElementById("fileDeleteText").textContent =
+      `„${f.name}“ (hochgeladen ${when}) wirklich löschen?`;
+    modal.classList.remove("hidden");
+    no.focus();
+    return new Promise(resolve => {
+      const close = answer => {
+        modal.classList.add("hidden");
+        yes.onclick = no.onclick = modal.onclick = modal.onkeydown = null;
+        resolve(answer);
+      };
+      yes.onclick = () => close(true);
+      no.onclick = () => close(false);
+      modal.onclick = e => { if (e.target === modal) close(false); };
+      modal.onkeydown = e => { if (e.key === "Escape") close(false); };
+    });
+  }
+
   window.deleteFile = async id => {
     const f = filesCache.find(x => x.id === id);
-    if (!f || !confirm(`„${f.name}“ wirklich löschen?`)) return;
+    if (!f || !(await askFileDelete(f))) return;
     const rm = await supabaseClient.storage.from(FILE_BUCKET).remove([f.pfad]);
     if (rm.error) { setFileStatus("Löschen fehlgeschlagen: " + rm.error.message, true); return; }
     const del = await supabaseClient.from("dateien").delete().eq("id", id);
